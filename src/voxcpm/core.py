@@ -11,6 +11,36 @@ from .model.voxcpm2 import VoxCPM2Model
 from .model.utils import next_and_close
 
 
+def resolve_model_path(
+    path_or_id: str,
+    cache_dir: str | None = None,
+    local_files_only: bool = False,
+) -> str:
+    """Resolve a model path: return as-is if it's a local directory,
+    otherwise download from HuggingFace Hub via ``snapshot_download()``.
+
+    This is the single shared helper used by both
+    :meth:`VoxCPM.from_pretrained` (inference) and the training WebUI.
+
+    Args:
+        path_or_id: Local directory path **or** HuggingFace Hub repo ID
+            (e.g. ``"openbmb/VoxCPM2"``).
+        cache_dir: Optional cache directory forwarded to
+            ``snapshot_download()``.
+        local_files_only: When *True*, never attempt a network download.
+
+    Returns:
+        Absolute local filesystem path to the model directory.
+    """
+    if os.path.isdir(path_or_id):
+        return path_or_id
+    return snapshot_download(
+        repo_id=path_or_id,
+        cache_dir=cache_dir,
+        local_files_only=local_files_only,
+    )
+
+
 class VoxCPM:
     def __init__(
         self,
@@ -45,14 +75,17 @@ class VoxCPM:
             file=sys.stderr,
         )
 
-        # If lora_weights_path is provided but no lora_config, create a default one
+        # If lora_weights_path is provided but no lora_config, load the saved
+        # lora_config.json (so r/alpha match the checkpoint); else use a default.
         if lora_weights_path is not None and lora_config is None:
-            lora_config = LoRAConfig(
-                enable_lm=True,
-                enable_dit=True,
-                enable_proj=False,
-            )
-            print(f"Auto-created default LoRAConfig for loading weights from: {lora_weights_path}", file=sys.stderr)
+            cfg_path = os.path.join(lora_weights_path, "lora_config.json")
+            if os.path.isdir(lora_weights_path) and os.path.isfile(cfg_path):
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    lora_config = LoRAConfig(**json.load(f)["lora_config"])
+                print(f"Loaded LoRAConfig from: {cfg_path}", file=sys.stderr)
+            else:
+                lora_config = LoRAConfig(enable_lm=True, enable_dit=True, enable_proj=False)
+                print(f"Auto-created default LoRAConfig for loading weights from: {lora_weights_path}", file=sys.stderr)
 
         # Determine model type from config.json architecture field
         config_path = os.path.join(voxcpm_model_path, "config.json")
@@ -145,20 +178,14 @@ class VoxCPM:
             ValueError: If neither a valid ``hf_model_id`` nor a resolvable
                 ``hf_model_id`` is provided.
         """
-        repo_id = hf_model_id
-        if not repo_id:
+        if not hf_model_id:
             raise ValueError("You must provide hf_model_id")
 
-        # Load from local path if provided
-        if os.path.isdir(repo_id):
-            local_path = repo_id
-        else:
-            # Otherwise, try from_pretrained (Hub); exit on failure
-            local_path = snapshot_download(
-                repo_id=repo_id,
-                cache_dir=cache_dir,
-                local_files_only=local_files_only,
-            )
+        local_path = resolve_model_path(
+            hf_model_id,
+            cache_dir=cache_dir,
+            local_files_only=local_files_only,
+        )
 
         return cls(
             voxcpm_model_path=local_path,
@@ -193,6 +220,7 @@ class VoxCPM:
         retry_badcase_max_times: int = 3,
         retry_badcase_ratio_threshold: float = 6.0,
         streaming: bool = False,
+        seed: Optional[int] = None,
     ) -> Generator[np.ndarray, None, None]:
         """Synthesize speech for the given text and return a single waveform.
 
@@ -215,6 +243,7 @@ class VoxCPM:
             retry_badcase_max_times: Maximum number of times to retry badcase.
             retry_badcase_ratio_threshold: Threshold for audio-to-text ratio.
             streaming: Whether to return a generator of audio chunks.
+            seed: Optional random seed for reproducibility.
         Returns:
             Generator of numpy.ndarray: 1D waveform array (float32) on CPU.
             Yields audio chunks for each generation step if ``streaming=True``,
@@ -291,6 +320,7 @@ class VoxCPM:
                 retry_badcase_max_times=retry_badcase_max_times,
                 retry_badcase_ratio_threshold=retry_badcase_ratio_threshold,
                 streaming=streaming,
+                seed=seed,
             )
 
             if streaming:

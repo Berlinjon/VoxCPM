@@ -29,6 +29,7 @@ except ImportError:
 
 import json
 
+from voxcpm.core import resolve_model_path
 from voxcpm.model import VoxCPMModel, VoxCPM2Model
 from voxcpm.model.voxcpm import LoRAConfig as LoRAConfigV1
 from voxcpm.model.voxcpm2 import LoRAConfig as LoRAConfigV2
@@ -51,6 +52,7 @@ def train(
     batch_size: int = 1,
     grad_accum_steps: int = 1,
     num_workers: int = 2,
+    preprocessing_num_workers: int = 1,
     num_iters: int = 100_000,
     log_interval: int = 100,
     valid_interval: int = 1_000,
@@ -90,6 +92,9 @@ def train(
     writer = SummaryWriter(log_dir=str(tb_dir)) if accelerator.rank == 0 else None
     tracker = TrainingTracker(writer=writer, log_file=str(save_dir / "train.log"), rank=accelerator.rank)
 
+    # Resolve HuggingFace Hub IDs to local paths (e.g. "openbmb/VoxCPM1.5")
+    pretrained_path = resolve_model_path(pretrained_path)
+
     # Auto-detect model architecture from config.json
     with open(os.path.join(pretrained_path, "config.json"), "r", encoding="utf-8") as _f:
         _arch = json.load(_f).get("architecture", "voxcpm").lower()
@@ -108,23 +113,44 @@ def train(
         f"Please set sample_rate: {expected_sr} in your training config. "
     )
 
-    train_ds, val_ds = load_audio_text_datasets(
-        train_manifest=train_manifest,
-        val_manifest=val_manifest,
-        sample_rate=sample_rate,
-    )
-
     def tokenize(batch):
         text_list = batch["text"]
         text_ids = [tokenizer(text) for text in text_list]
         return {"text_ids": text_ids}
 
-    train_ds = train_ds.map(tokenize, batched=True, remove_columns=["text"])
-    # Save original validation texts for audio generation display
-    val_texts = None
-    if val_ds is not None:
-        val_texts = list(val_ds["text"])  # Save original texts
-        val_ds = val_ds.map(tokenize, batched=True, remove_columns=["text"])
+    def prepare_datasets():
+        prepared_train_ds, prepared_val_ds = load_audio_text_datasets(
+            train_manifest=train_manifest,
+            val_manifest=val_manifest,
+            sample_rate=sample_rate,
+            num_proc=preprocessing_num_workers,
+            prepare_durations=max_batch_tokens > 0,
+        )
+        prepared_train_ds = prepared_train_ds.map(
+            tokenize,
+            batched=True,
+            remove_columns=["text"],
+            num_proc=preprocessing_num_workers,
+            desc="Tokenizing training text",
+        )
+        prepared_val_texts = None
+        if prepared_val_ds is not None:
+            prepared_val_texts = list(prepared_val_ds["text"])
+            prepared_val_ds = prepared_val_ds.map(
+                tokenize,
+                batched=True,
+                remove_columns=["text"],
+                num_proc=preprocessing_num_workers,
+                desc="Tokenizing validation text",
+            )
+        return prepared_train_ds, prepared_val_ds, prepared_val_texts
+
+    # Build the Hugging Face cache once. Other ranks wait and then reuse it.
+    if accelerator.rank == 0:
+        train_ds, val_ds, val_texts = prepare_datasets()
+    accelerator.barrier()
+    if accelerator.rank != 0:
+        train_ds, val_ds, val_texts = prepare_datasets()
 
     dataset_cnt = int(max(train_ds["dataset_id"])) + 1 if "dataset_id" in train_ds.column_names else 1
     num_train_samples = len(train_ds)
@@ -599,7 +625,9 @@ def generate_sample_audio(
             )
             with torch.no_grad():
                 with autocast_ctx:
-                    generated = unwrapped_model.generate(target_text=text, inference_timesteps=10, cfg_value=2.0)
+                    generated = unwrapped_model.generate(
+                        target_text=text, inference_timesteps=10, cfg_value=2.0, seed=42
+                    )
 
             # Restore training setup
             # unwrapped_model.to(torch.float32)
@@ -682,7 +710,7 @@ def load_checkpoint(model, optimizer, scheduler, save_dir: Path, rank: int = 0):
 
                 state_dict = load_file(str(lora_weights_path))
             else:
-                ckpt = torch.load(lora_weights_path, map_location="cpu")
+                ckpt = torch.load(lora_weights_path, map_location="cpu", weights_only=True)
                 state_dict = ckpt.get("state_dict", ckpt)
 
             unwrapped.load_state_dict(state_dict, strict=False)
@@ -700,7 +728,7 @@ def load_checkpoint(model, optimizer, scheduler, save_dir: Path, rank: int = 0):
 
                 state_dict = load_file(str(model_path))
             else:
-                ckpt = torch.load(model_path, map_location="cpu")
+                ckpt = torch.load(model_path, map_location="cpu", weights_only=True)
                 state_dict = ckpt.get("state_dict", ckpt)
 
             unwrapped.load_state_dict(state_dict, strict=False)
@@ -710,14 +738,14 @@ def load_checkpoint(model, optimizer, scheduler, save_dir: Path, rank: int = 0):
     # Load optimizer state
     optimizer_path = latest_folder / "optimizer.pth"
     if optimizer_path.exists():
-        optimizer.load_state_dict(torch.load(optimizer_path, map_location="cpu"))
+        optimizer.load_state_dict(torch.load(optimizer_path, map_location="cpu", weights_only=True))
         if rank == 0:
             print(f"Loaded optimizer state from {optimizer_path}", file=sys.stderr)
 
     # Load scheduler state
     scheduler_path = latest_folder / "scheduler.pth"
     if scheduler_path.exists():
-        scheduler.load_state_dict(torch.load(scheduler_path, map_location="cpu"))
+        scheduler.load_state_dict(torch.load(scheduler_path, map_location="cpu", weights_only=True))
         if rank == 0:
             print(f"Loaded scheduler state from {scheduler_path}", file=sys.stderr)
 
